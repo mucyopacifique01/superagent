@@ -1,13 +1,27 @@
-import type { ReactNode } from 'react';
-import { User, Bot, Zap, Telescope, Loader2, Ban } from 'lucide-react';
-import type { Message } from '@/types/chat';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Ban, Bot, Check, Edit3, FileText, Loader2, Telescope, User, X, Zap } from 'lucide-react';
+import type { Attachment, Message } from '@/types/chat';
 
 interface ChatMessageProps {
   message: Message;
+  onEdit?: (messageId: string, content: string) => void;
 }
 
-export function ChatMessage({ message }: ChatMessageProps) {
+export function ChatMessage({ message, onEdit }: ChatMessageProps) {
   const isUser = message.role === 'user';
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+
+  useEffect(() => {
+    setDraft(message.content);
+  }, [message.id, message.content]);
+
+  const saveEdit = () => {
+    const next = draft.trim();
+    if (!next || !onEdit) return;
+    onEdit(message.id, next);
+    setEditing(false);
+  };
 
   return (
     <div className={`flex gap-3 px-4 md:px-6 py-5 ${isUser ? '' : 'bg-white/[0.02]'}`}>
@@ -52,20 +66,87 @@ export function ChatMessage({ message }: ChatMessageProps) {
               failed
             </span>
           )}
-        </div>
-        <div className="text-sm text-neutral-200 leading-relaxed break-words space-y-2">
-          {isUser ? (
-            <p className="whitespace-pre-wrap">{message.content}</p>
-          ) : message.content ? (
-            renderMarkdown(message.content)
-          ) : (
-            <p className="text-neutral-500 italic">
-              {message.status === 'cancelled' ? 'Stopped before an answer was saved.' : 'Waiting for the agent team...'}
-            </p>
+          {isUser && onEdit && !editing && (
+            <button
+              type="button"
+              onClick={() => setEditing(true)}
+              className="ml-auto inline-flex items-center gap-1 text-[10px] text-neutral-500 hover:text-neutral-200 transition-colors"
+              aria-label="Edit message"
+            >
+              <Edit3 size={12} />
+              Edit
+            </button>
           )}
         </div>
+
+        {message.attachments && message.attachments.length > 0 && (
+          <div className="flex flex-wrap gap-2 mb-3">
+            {message.attachments.map((attachment) => (
+              <AttachmentPreview key={attachment.id} attachment={attachment} />
+            ))}
+          </div>
+        )}
+
+        {editing ? (
+          <div className="space-y-2">
+            <textarea
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              rows={Math.min(8, Math.max(2, draft.split('\n').length))}
+              autoFocus
+              className="w-full rounded-xl bg-[#242424] border border-white/15 px-3 py-2.5 text-sm text-neutral-100 outline-none focus:border-blue-400/60 resize-y"
+            />
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={saveEdit} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white">
+                <Check size={13} />
+                Send edited message
+              </button>
+              <button type="button" onClick={() => { setDraft(message.content); setEditing(false); }} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-neutral-300">
+                <X size={13} />
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="text-sm text-neutral-200 leading-relaxed break-words space-y-2">
+            {isUser ? (
+              <p className="whitespace-pre-wrap">{message.content}</p>
+            ) : message.content ? (
+              renderMarkdown(message.content)
+            ) : (
+              <p className="text-neutral-500 italic">
+                {message.status === 'cancelled' ? 'Stopped before an answer was saved.' : 'Waiting for the agent team...'}
+              </p>
+            )}
+          </div>
+        )}
       </div>
     </div>
+  );
+}
+
+function AttachmentPreview({ attachment }: { attachment: Attachment }) {
+  if (attachment.kind === 'image' && attachment.url) {
+    return (
+      <a href={attachment.url} target="_blank" rel="noopener noreferrer" className="block overflow-hidden rounded-xl border border-white/10 hover:border-white/25 transition-colors">
+        <img src={attachment.url} alt={attachment.name} className="max-w-[260px] max-h-56 object-cover" />
+      </a>
+    );
+  }
+
+  return (
+    <a
+      href={attachment.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 hover:bg-white/[0.08] transition-colors"
+    >
+      <FileText size={16} className="text-blue-300 shrink-0" />
+      <span className="min-w-0">
+        <span className="block max-w-[180px] truncate text-xs text-neutral-200">{attachment.name}</span>
+        <span className="block text-[10px] text-neutral-500">{formatBytes(attachment.size)}</span>
+      </span>
+    </a>
   );
 }
 

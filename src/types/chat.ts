@@ -9,6 +9,18 @@ export type MessageMode = 'fast' | 'advanced';
 
 export type MessageStatus = 'running' | 'complete' | 'cancelled' | 'failed';
 
+export type AttachmentKind = 'image' | 'text' | 'file';
+
+export interface Attachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  kind: AttachmentKind;
+  url?: string;
+}
+
 export interface Message {
   id: string;
   chat_id: string;
@@ -21,6 +33,7 @@ export interface Message {
   latency_ms?: number | null;
   steps?: AgentStep[] | null;
   job_id?: string | null;
+  attachments?: Attachment[] | null;
 }
 
 export interface AgentStep {
