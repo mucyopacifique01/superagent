@@ -54,6 +54,168 @@ interface AgentStep {
   status: "pending" | "active" | "done";
 }
 
+interface AttachmentRef {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  path: string;
+  kind: "image" | "text" | "file";
+}
+
+const ATTACHMENT_BUCKET = "chat-attachments";
+const MAX_ATTACHMENTS = 5;
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const MAX_TEXT_ATTACHMENT_CHARS = 12000;
+const MAX_IMAGE_ATTACHMENTS = 4;
+
+function isAllowedMime(mime: string) {
+  if (/^image\/(png|jpe?g|webp|gif|bmp)$/.test(mime)) return true;
+  if (mime === "application/pdf" || mime === "application/json" || mime === "application/octet-stream") return true;
+  return mime.startsWith("text/");
+}
+
+// Attachments arrive as metadata from the browser; every field is re-checked here.
+// Ownership comes from the caller id (storage paths are `<user_id>/<chat_id>/<file>`),
+// never from the payload.
+function sanitizeAttachments(
+  caller: Caller,
+  raw: unknown[],
+): { ok: true; attachments: AttachmentRef[] } | { ok: false; error: string } {
+  if (raw.length > MAX_ATTACHMENTS) {
+    return { ok: false, error: `At most ${MAX_ATTACHMENTS} attachments are allowed per message.` };
+  }
+  const out: AttachmentRef[] = [];
+  let totalBytes = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") return { ok: false, error: "Invalid attachment." };
+    const a = item as Record<string, unknown>;
+    const path = typeof a.path === "string" ? a.path : "";
+    const name = typeof a.name === "string" && a.name.trim() ? a.name.trim().slice(0, 200) : "file";
+    const mimeType = typeof a.mimeType === "string" && a.mimeType ? a.mimeType : "application/octet-stream";
+    const size = typeof a.size === "number" && Number.isFinite(a.size) ? a.size : 0;
+    const kind = a.kind === "image" || a.kind === "text" ? a.kind : "file";
+    if (!path.startsWith(`${caller.id}/`)) {
+      return { ok: false, error: "Attachments must come from your own storage folder." };
+    }
+    if (!isAllowedMime(mimeType)) {
+      return { ok: false, error: `${name} is not a supported file type.` };
+    }
+    totalBytes += size;
+    if (size > MAX_ATTACHMENT_BYTES || totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      return { ok: false, error: `Attached files are too large (8 MB per file, 25 MB total).` };
+    }
+    out.push({
+      id: typeof a.id === "string" ? a.id.slice(0, 64) : crypto.randomUUID(),
+      name,
+      mimeType,
+      size,
+      path: path.slice(0, 512),
+      kind,
+    });
+  }
+  return { ok: true, attachments: out };
+}
+
+function encodeStoragePath(path: string) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+async function fetchAttachmentBytes(
+  caller: Caller,
+  att: AttachmentRef,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; error: string }> {
+  const res = await fetch(
+    `${SUPABASE_URL}/storage/v1/object/${ATTACHMENT_BUCKET}/${encodeStoragePath(att.path)}`,
+    { headers: { Authorization: `Bearer ${caller.token}`, apikey: SUPABASE_ANON_KEY } },
+  );
+  if (!res.ok) return { ok: false, error: `Could not read ${att.name}.` };
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+    return { ok: false, error: `${att.name} is too large to include.` };
+  }
+  return { ok: true, bytes };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+// Turns validated attachments into multimodal content parts for the fast model:
+// images become base64 data URLs, text files become quoted context, other binary
+// files are acknowledged but not read.
+async function buildAttachmentParts(
+  caller: Caller,
+  attachments: AttachmentRef[],
+): Promise<{ parts: Record<string, unknown>[]; errors: string[] }> {
+  const parts: Record<string, unknown>[] = [];
+  const errors: string[] = [];
+  let textBudget = MAX_TEXT_ATTACHMENT_CHARS;
+  let imageCount = 0;
+
+  for (const att of attachments) {
+    if (att.kind === "image") {
+      if (imageCount >= MAX_IMAGE_ATTACHMENTS) continue;
+      const fetched = await fetchAttachmentBytes(caller, att);
+      if (!fetched.ok) {
+        errors.push(fetched.error);
+        continue;
+      }
+      imageCount += 1;
+      parts.push({
+        type: "image_url",
+        image_url: { url: `data:${att.mimeType};base64,${bytesToBase64(fetched.bytes)}` },
+      });
+    } else if (att.kind === "text" && att.mimeType !== "application/pdf") {
+      const fetched = await fetchAttachmentBytes(caller, att);
+      if (!fetched.ok) {
+        errors.push(fetched.error);
+        continue;
+      }
+      let text = new TextDecoder().decode(fetched.bytes);
+      if (text.length > textBudget) {
+        text = `${text.slice(0, Math.max(textBudget, 0))}\n...[truncated]`;
+      }
+      if (!text.trim()) continue;
+      textBudget -= text.length;
+      parts.push({ type: "text", text: `Attached file "${att.name}":\n\n${text}` });
+    } else {
+      parts.push({
+        type: "text",
+        text: `The user attached "${att.name}" (${att.mimeType}, ${att.size} bytes). This file type cannot be read in this mode; say so if the answer depends on its contents.`,
+      });
+    }
+  }
+
+  return { parts, errors };
+}
+
+// Advanced mode runs over plain text: text files are inlined, images and PDFs are noted.
+async function describeAttachmentsForCrew(caller: Caller, attachments: AttachmentRef[]): Promise<string> {
+  const blocks: string[] = [];
+  let textBudget = MAX_TEXT_ATTACHMENT_CHARS;
+  for (const att of attachments) {
+    if (att.kind === "text" && att.mimeType !== "application/pdf") {
+      const fetched = await fetchAttachmentBytes(caller, att);
+      if (!fetched.ok) continue;
+      let text = new TextDecoder().decode(fetched.bytes);
+      if (text.length > textBudget) text = `${text.slice(0, Math.max(textBudget, 0))}\n...[truncated]`;
+      if (!text.trim()) continue;
+      textBudget -= text.length;
+      blocks.push(`Attached file "${att.name}":\n\n${text.slice(0, 6000)}`);
+    } else {
+      blocks.push(`The user attached "${att.name}" (${att.mimeType}, ${att.size} bytes); its contents are not readable in this mode.`);
+    }
+  }
+  return blocks.join("\n\n");
+}
+
 const enc = new TextEncoder();
 
 function json(body: unknown, status = 200) {
