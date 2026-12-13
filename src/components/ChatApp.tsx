@@ -5,7 +5,7 @@ import { ModeSelector } from '@/components/ModeSelector';
 import { BackendSelector, type BackendType } from '@/components/BackendSelector';
 import type { User } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
-import type { Attachment, Chat, Message, AgentStep, ChatMode, Routing, RunProgress, ServerConfig } from '@/types/chat';
+import type { Chat, Message, AgentStep, ChatMode, Routing, RunProgress, ServerConfig } from '@/types/chat';
 import { Sidebar } from '@/components/Sidebar';
 import { ChatMessage } from '@/components/ChatMessage';
 import { ChatInput } from '@/components/ChatInput';
@@ -19,25 +19,6 @@ interface ChatAppProps {
 const POLL_INTERVAL_MS = 4000;
 const ADVANCED_MAX_MS = 30 * 60 * 1000;
 const FASTAPI_BASE = (import.meta.env.VITE_FASTAPI_URL as string | undefined)?.replace(/\/+$/, '');
-const ATTACHMENT_BUCKET = 'chat-attachments';
-const TEXT_ATTACHMENT_EXTENSIONS = /\.(txt|md|markdown|csv|json|js|jsx|ts|tsx|py|sql|css|html|xml|yaml|yml|log)$/i;
-
-function attachmentKind(file: File): Attachment['kind'] {
-  if (file.type.startsWith('image/')) return 'image';
-  if (file.type === 'application/pdf' || file.type.startsWith('text/') || TEXT_ATTACHMENT_EXTENSIONS.test(file.name)) return 'text';
-  return 'file';
-}
-
-async function withSignedUrls(attachments: Attachment[]): Promise<Attachment[]> {
-  return Promise.all(
-    attachments.map(async (attachment) => {
-      const { data: signed } = await supabase.storage
-        .from(ATTACHMENT_BUCKET)
-        .createSignedUrl(attachment.path, 3600);
-      return { ...attachment, url: signed?.signedUrl };
-    }),
-  );
-}
 
 export function ChatApp({ user, onSignOut }: ChatAppProps) {
   const [chats, setChats] = useState<Chat[]>([]);
@@ -93,17 +74,8 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
       setError('Failed to load messages');
       return [];
     }
-
-    const messagesWithUrls = await Promise.all(
-      (data as Message[]).map(async (message) => {
-        if (!message.attachments?.length) return message;
-        const attachments = await withSignedUrls(message.attachments);
-        return { ...message, attachments };
-      }),
-    );
-
-    setMessages(messagesWithUrls);
-    return messagesWithUrls;
+    setMessages(data as Message[]);
+    return data as Message[];
   }, []);
 
   useEffect(() => {
@@ -174,13 +146,6 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
   };
 
   const handleDeleteChat = async (chatId: string) => {
-    const { data: rows } = await supabase.from('messages').select('attachments').eq('chat_id', chatId);
-    const paths = (rows ?? []).flatMap((row) => {
-      const attachments = Array.isArray(row.attachments) ? row.attachments : [];
-      return attachments.flatMap((attachment) => typeof attachment?.path === 'string' ? [attachment.path] : []);
-    });
-    if (paths.length > 0) await supabase.storage.from(ATTACHMENT_BUCKET).remove(paths);
-
     const { error: err } = await supabase.from('chats').delete().eq('id', chatId);
     if (err) {
       setError('Failed to delete chat');
@@ -310,25 +275,7 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
     throw new Error(data?.message ?? 'FastAPI returned an error');
   };
 
-  const uploadAttachments = async (files: File[], chatId: string): Promise<Attachment[]> => {
-    const uploaded: Attachment[] = [];
-    for (const file of files) {
-      const path = `${user.id}/${chatId}/${crypto.randomUUID()}-${file.name}`;
-      const { error: uploadError } = await supabase.storage.from(ATTACHMENT_BUCKET).upload(path, file);
-      if (uploadError) throw new Error(`Failed to upload ${file.name}`);
-      uploaded.push({
-        id: crypto.randomUUID(),
-        name: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        size: file.size,
-        path,
-        kind: attachmentKind(file),
-      });
-    }
-    return uploaded;
-  };
-
-  const handleSend = async (text: string, files: File[] = [], historyOverride?: Message[]) => {
+  const handleSend = async (text: string) => {
     setError(null);
     setLoading(true);
     resetRun();
@@ -339,7 +286,7 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
     abortRef.current = controller;
 
     let chatId = activeChatId;
-    let currentMessages = historyOverride ?? messages;
+    let currentMessages = messages;
 
     try {
       const { data: sessionData } = await supabase.auth.getSession();
@@ -358,17 +305,14 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
         loadChats();
       }
 
-      const attachments = await uploadAttachments(files, chatId);
-
       const { data: userMsgData, error: userMsgError } = await supabase
         .from('messages')
-        .insert({ chat_id: chatId, role: 'user', content: text, attachments: attachments.length ? attachments : null })
+        .insert({ chat_id: chatId, role: 'user', content: text })
         .select()
         .single();
       if (userMsgError || !userMsgData) throw new Error('Failed to save message');
 
       const userMsg = userMsgData as Message;
-      if (attachments.length > 0) userMsg.attachments = await withSignedUrls(attachments);
       currentMessages = [...currentMessages, userMsg];
       setMessages(currentMessages);
 
@@ -385,7 +329,7 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
           method: 'POST',
           headers: await authHeaders(),
           signal: controller.signal,
-          body: JSON.stringify({ message: text, chatId, history, mode, stream: wantStream, attachments }),
+          body: JSON.stringify({ message: text, chatId, history, mode, stream: wantStream }),
         });
 
         const contentType = res.headers.get('content-type') ?? '';
@@ -422,33 +366,6 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
       setLoading(false);
       setStreamingText('');
     }
-  };
-
-  const handleEditMessage = async (messageId: string, content: string) => {
-    if (loading) return;
-    const index = messages.findIndex((m) => m.id === messageId);
-    if (index === -1 || messages[index].role !== 'user') return;
-
-    const staleIds = messages
-      .slice(index + 1)
-      .filter((m) => m.role === 'assistant')
-      .map((m) => m.id);
-    if (staleIds.length > 0) {
-      const { error: deleteError } = await supabase.from('messages').delete().in('id', staleIds);
-      if (deleteError) {
-        setError('Failed to update the conversation');
-        return;
-      }
-    }
-    const { error: updateError } = await supabase.from('messages').update({ content }).eq('id', messageId);
-    if (updateError) {
-      setError('Failed to update the message');
-      return;
-    }
-
-    const history = messages.slice(0, index);
-    setMessages(history);
-    await handleSend(content, [], history);
   };
 
   const handleStop = async () => {
@@ -542,7 +459,7 @@ export function ChatApp({ user, onSignOut }: ChatAppProps) {
             )}
 
             {messages.map((msg) => (
-              <ChatMessage key={msg.id} message={msg} onEdit={handleEditMessage} />
+              <ChatMessage key={msg.id} message={msg} />
             ))}
 
             {loading && (
